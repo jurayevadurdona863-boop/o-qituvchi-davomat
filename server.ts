@@ -529,7 +529,7 @@ th{text-align:left;color:#94a3b8;font-size:11px;text-transform:uppercase;padding
 td{padding:9px 8px;border-bottom:1px solid #0f172a;vertical-align:top}.b{padding:3px 10px;border-radius:99px;font-size:11px;font-weight:700}
 </style></head><body>
 <h1>🛡️ Davomat nazorati — ${tn.dateStr}</h1><div class="s">Har 60 soniyada yangilanadi · ${hhmmOf(tn.total)}</div>
-<a href="/admin/employees?key=${key}">👥 Xodimlarni boshqarish</a> · <a href="/registered?key=${key}">✅ Ro'yxatdan o'tganlar</a>
+<a href="/admin/employees?key=${key}">👥 Xodimlarni boshqarish</a> · <a href="/registered?key=${key}">✅ Ro'yxatdan o'tganlar</a> · <a href="/api/export?key=${key}">📊 Excel (CSV)</a>
 <div class="k"><div><b style="color:#10b981">${count('Ishda')}</b>Ishda</div><div><b style="color:#f43f5e">${count('Hududdan tashqarida')}</b>Tashqarida</div>
 <div><b style="color:#f59e0b">${count("Aloqa yo'q")}</b>Aloqa yo'q</div><div><b style="color:#94a3b8">${count('Kelmagan')}</b>Kelmagan</div>
 <div><b style="color:#38bdf8">${count('Ketdi')}</b>Ketgan</div></div>
