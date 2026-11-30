@@ -17,24 +17,32 @@ const DB_FILE = process.env.DB_PATH || 'attendance.db';
 // Bepul Render'da fayllar har restartda o'chadi. Baza fayli bo'lmasa, Telegramda
 // "pin" qilingan oxirgi zaxira faylini topib, qayta yuklab olamiz.
 let restoreUncertain = false;
+const backupStatus: { lastOk: number | null; lastError: string | null; lastSkip: string | null; restored: string } = {
+  lastOk: null,
+  lastError: null,
+  lastSkip: null,
+  restored: 'kerak emas',
+};
 async function restoreDbFromTelegram() {
   const token = process.env.TELEGRAM_BOT_TOKEN || '';
   const chats = (process.env.TELEGRAM_CHAT_IDS || '').split(',').map((x) => x.trim()).filter(Boolean);
   if (fs.existsSync(DB_FILE) || !token || chats.length === 0) return;
   const api = `https://api.telegram.org/bot${token}`;
+  let readable = 0; // nechta chat o'qildi (getChat muvaffaqiyatli)
   for (const chatId of chats) {
     try {
       const c: any = await (await fetch(`${api}/getChat?chat_id=${encodeURIComponent(chatId)}`)).json();
       if (!c.ok) {
+        // masalan, admin yangi botga hali /start bosmagan: bu boshqa chatlarni tekshirishga xalaqit bermaydi
         console.error(`Zaxira: getChat xato (${chatId}):`, c.description);
-        restoreUncertain = true;
         continue;
       }
+      readable++;
       const doc = c.result?.pinned_message?.document;
       if (!doc || !String(doc.file_name || '').startsWith('attendance-backup')) continue;
       const f: any = await (await fetch(`${api}/getFile?file_id=${encodeURIComponent(doc.file_id)}`)).json();
       if (!f.ok) {
-        restoreUncertain = true;
+        console.error('Zaxira: getFile xato:', f.description);
         continue;
       }
       const r = await fetch(`https://api.telegram.org/file/bot${token}/${f.result.file_path}`);
@@ -45,15 +53,23 @@ async function restoreDbFromTelegram() {
       }
       fs.mkdirSync(path.dirname(path.resolve(DB_FILE)), { recursive: true });
       fs.writeFileSync(DB_FILE, buf);
-      console.log(`✅ Baza Telegramdagi zaxiradan tiklandi (${buf.length} bayt)`);
+      console.log(`✅ Baza Telegramdagi zaxiradan tiklandi (${buf.length} bayt, ${doc.file_name})`);
+      backupStatus.restored = `tiklandi: ${doc.file_name}`;
       restoreUncertain = false;
       return;
     } catch (e) {
       console.error('Zaxirani tiklashda xato:', e);
-      restoreUncertain = true;
     }
   }
-  console.log('Telegramda zaxira topilmadi, bo\'sh baza bilan boshlanadi');
+  // faqat HECH BIR chat o'qilmagan bo'lsa (tarmoq/token xatosi) holat noaniq: eski zaxira ustiga yozmaymiz
+  if (readable === 0) {
+    restoreUncertain = true;
+    backupStatus.restored = "NOANIQ: hech bir chat o'qilmadi";
+    console.error("Zaxirani tekshirib bo'lmadi (hech bir chat o'qilmadi), zaxira yuborish to'xtatildi");
+  } else {
+    backupStatus.restored = 'zaxira topilmadi, bo\'sh baza';
+    console.log('Telegramda zaxira topilmadi, bo\'sh baza bilan boshlanadi');
+  }
 }
 await restoreDbFromTelegram();
 
@@ -190,6 +206,7 @@ let backupTimer: ReturnType<typeof setTimeout> | null = null;
 async function backupDbToTelegram(reason: string) {
   if (!TELEGRAM_BOT_TOKEN || TELEGRAM_CHAT_IDS.length === 0) return;
   if (restoreUncertain) {
+    backupStatus.lastSkip = 'tiklash holati noaniq';
     console.error("Zaxira o'tkazib yuborildi: tiklash holati noaniq (eski zaxira ustiga yozmaslik uchun)");
     return;
   }
@@ -199,46 +216,70 @@ async function backupDbToTelegram(reason: string) {
   }
   backupBusy = true;
   const api = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}`;
-  const chatId = process.env.BACKUP_CHAT_ID || TELEGRAM_CHAT_IDS[0];
+  const targets = process.env.BACKUP_CHAT_ID ? [process.env.BACKUP_CHAT_ID] : TELEGRAM_CHAT_IDS;
   const tmp = path.join(os.tmpdir(), `attendance-backup-${Date.now()}.db`);
   try {
     await db.backup(tmp);
     const buf = fs.readFileSync(tmp);
     const tn = getTashkentTimeDetails();
     const name = `attendance-backup-${tn.dateStr.replace(/\./g, '-')}_${tn.timeStr.replace(':', '-')}.db`;
+    const rows = (db.prepare('SELECT COUNT(*) AS n FROM attendance').get() as { n: number }).n;
+    const errors: string[] = [];
 
-    // eski pin xabarini eslab qolamiz (keyin olib tashlaymiz)
-    let oldPinId: number | null = null;
-    try {
-      const c: any = await (await fetch(`${api}/getChat?chat_id=${encodeURIComponent(chatId)}`)).json();
-      oldPinId = c.result?.pinned_message?.message_id ?? null;
-    } catch {}
+    // zaxira birinchi ishlaydigan chatga ketadi (birinchi admin hali /start bosmagan bo'lsa, keyingisiga)
+    for (const chatId of targets) {
+      try {
+        const c: any = await (await fetch(`${api}/getChat?chat_id=${encodeURIComponent(chatId)}`)).json();
+        if (!c.ok) {
+          errors.push(`${chatId}: ${c.description}`);
+          continue;
+        }
+        const pinned = c.result?.pinned_message;
+        const oldPinId: number | null = pinned?.message_id ?? null;
+        const oldIsBackup = String(pinned?.document?.file_name || '').startsWith('attendance-backup');
 
-    const form = new FormData();
-    form.append('chat_id', chatId);
-    form.append('disable_notification', 'true');
-    form.append('caption', `💾 Baza zaxirasi (${reason}) — o'chirmang`);
-    form.append('document', new Blob([buf]), name);
-    const j: any = await (await fetch(`${api}/sendDocument`, { method: 'POST', body: form })).json();
-    if (!j.ok) {
-      console.error('Zaxira yuborilmadi:', j.description);
-      return;
+        // bo'sh baza mavjud zaxira o'rnini egallamasin
+        if (rows === 0 && oldIsBackup) {
+          backupStatus.lastSkip = `bo'sh baza: mavjud zaxira saqlandi (${new Date().toISOString()})`;
+          console.error("Zaxira o'tkazib yuborildi: baza bo'sh, qadalgan zaxira o'zgarmaydi");
+          return;
+        }
+
+        const form = new FormData();
+        form.append('chat_id', chatId);
+        form.append('disable_notification', 'true');
+        form.append('caption', `💾 Baza zaxirasi (${reason}) — o'chirmang`);
+        form.append('document', new Blob([buf]), name);
+        const j: any = await (await fetch(`${api}/sendDocument`, { method: 'POST', body: form })).json();
+        if (!j.ok) {
+          errors.push(`${chatId}: ${j.description}`);
+          continue;
+        }
+        const newId = j.result.message_id;
+        await fetch(`${api}/pinChatMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: chatId, message_id: newId, disable_notification: true }),
+        });
+        if (oldPinId && oldPinId !== newId) {
+          await fetch(`${api}/unpinChatMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: chatId, message_id: oldPinId }),
+          });
+        }
+        backupStatus.lastOk = Date.now();
+        backupStatus.lastError = null;
+        console.log(`💾 Zaxira yuborildi (${reason}, ${buf.length} bayt, ${rows} yozuv, chat ${chatId})`);
+        return;
+      } catch (e: any) {
+        errors.push(`${chatId}: ${e?.message || e}`);
+      }
     }
-    const newId = j.result.message_id;
-    await fetch(`${api}/pinChatMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, message_id: newId, disable_notification: true }),
-    });
-    if (oldPinId && oldPinId !== newId) {
-      await fetch(`${api}/unpinChatMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: chatId, message_id: oldPinId }),
-      });
-    }
-    console.log(`💾 Zaxira yuborildi (${reason}, ${buf.length} bayt)`);
-  } catch (e) {
+    backupStatus.lastError = errors.join(' | ') || 'noma\'lum xato';
+    console.error('Zaxira hech bir chatga yuborilmadi:', backupStatus.lastError);
+  } catch (e: any) {
+    backupStatus.lastError = String(e?.message || e);
     console.error('Zaxira xatosi:', e);
   } finally {
     try { fs.rmSync(tmp, { force: true }); } catch {}
@@ -1201,6 +1242,12 @@ ${msg ? `<div class="msg">${esc(msg)}</div>` : ''}
       telegram_backup: !!TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_IDS.length > 0,
       work_hours: 'Mon-Fri: 08:30-16:00, Sat: 08:30-13:00',
       telegram_configured: !!TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_IDS.length > 0,
+      backup: {
+        restore: backupStatus.restored,
+        last_ok: backupStatus.lastOk ? new Date(backupStatus.lastOk).toISOString() : null,
+        last_error: backupStatus.lastError,
+        last_skip: backupStatus.lastSkip,
+      },
       timestamp: new Date().toISOString(),
     });
   });
